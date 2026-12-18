@@ -3,9 +3,11 @@ from unittest.mock import Mock
 
 from dhapi_expry_defer import (
     DEFER_URL,
+    LOGIN_PROBE_URL,
+    LOGIN_SUCCESS_URL,
     defer_password_change,
-    finish_dhapi_login_session,
     is_expiry_notice_error,
+    is_logged_in,
     wrap_login,
 )
 
@@ -24,67 +26,136 @@ class ExpiryNoticeDetectionTest(unittest.TestCase):
         )
 
 
+def _resp(status=200, json_body=None, location=None):
+    resp = Mock(status_code=status)
+    resp.headers = {"Location": location} if location else {}
+    if isinstance(json_body, Exception):
+        resp.json.side_effect = json_body
+    else:
+        resp.json.return_value = json_body
+    return resp
+
+
 class DeferPasswordChangeTest(unittest.TestCase):
-    def test_posts_empty_json_to_later_endpoint(self):
+    def test_posts_empty_json_to_expiry_page_endpoint(self):
         session = Mock()
-        resp = Mock()
-        resp.status_code = 200
-        resp.json.return_value = {"data": {"userId": "x"}}
-        session.post.return_value = resp
+        session.post.return_value = _resp(json_body={"data": {"resultCnt": 1}})
 
-        data = defer_password_change(session)
+        body = defer_password_change(session)
 
-        self.assertEqual(data["data"]["userId"], "x")
+        self.assertEqual(body["data"]["resultCnt"], 1)
         session.post.assert_called_once()
         args, kwargs = session.post.call_args
         self.assertEqual(args[0], DEFER_URL)
+        self.assertTrue(DEFER_URL.endswith("/mbrsrvc/nxtChngProc.do"))
         self.assertEqual(kwargs["json"], {})
+        self.assertEqual(kwargs["headers"]["requestMenuUri"], "/mbrsrvc/ExpryPswdNoti")
         self.assertNotIn("password", str(kwargs).lower())
         self.assertNotIn("userPswd", str(kwargs))
 
-    def test_rejects_non_json_and_result_code(self):
+    def test_rejects_bad_status_non_json_and_shape(self):
         session = Mock()
-        bad_status = Mock(status_code=500)
-        session.post.return_value = bad_status
+        for resp in (
+            _resp(status=500),
+            _resp(json_body=ValueError("not json")),
+            _resp(json_body=["not", "a", "dict"]),
+            _resp(json_body={"resultCode": None}),
+        ):
+            session.post.return_value = resp
+            with self.assertRaises(RuntimeError):
+                defer_password_change(session)
+
+    def test_18_dec_answer_is_not_success(self):
+        # What /sy/updatePswdChgLate.do returned on 2026-12-18 while logged out:
+        # 200, resultCode null, empty userId. The old check took it as success.
+        session = Mock()
+        session.post.return_value = _resp(json_body={
+            "resultCode": None, "resultMessage": None, "data": {"userId": ""},
+        })
         with self.assertRaises(RuntimeError):
             defer_password_change(session)
 
-        html = Mock(status_code=200)
-        html.json.side_effect = ValueError("not json")
-        session.post.return_value = html
-        with self.assertRaises(RuntimeError):
+    def test_zero_result_count_reports_site_message(self):
+        session = Mock()
+        session.post.return_value = _resp(
+            json_body={"data": {"resultCnt": 0, "resultMsg": "유예 불가"}}
+        )
+        with self.assertRaisesRegex(RuntimeError, "유예 불가"):
             defer_password_change(session)
 
-        refused = Mock(status_code=200)
-        refused.json.return_value = {"resultCode": "FAIL"}
-        session.post.return_value = refused
-        with self.assertRaises(RuntimeError):
-            defer_password_change(session)
+
+class LoginProbeTest(unittest.TestCase):
+    def test_redirect_to_login_means_logged_out(self):
+        session = Mock()
+        session.get.return_value = _resp(
+            status=302, location="https://www.dhlottery.co.kr/login"
+        )
+        self.assertFalse(is_logged_in(session))
+        args, kwargs = session.get.call_args
+        self.assertEqual(args[0], LOGIN_PROBE_URL)
+        self.assertFalse(kwargs["allow_redirects"])
+
+    def test_page_means_logged_in(self):
+        session = Mock()
+        session.get.return_value = _resp(status=200)
+        self.assertTrue(is_logged_in(session))
+
+
+def _client(get_side_effect):
+    client = Mock()
+    client._base_url = "https://www.dhlottery.co.kr"
+    client._game645_page = "https://ol.dhlottery.co.kr/olotto/game/game645.do"
+    client._session.get.side_effect = get_side_effect
+    return client
+
+
+def _site(logged_in):
+    def get(url, **kwargs):
+        if url == LOGIN_PROBE_URL:
+            if logged_in:
+                return _resp(status=200)
+            return _resp(status=302, location="https://www.dhlottery.co.kr/login")
+        return _resp(status=200)
+    return get
 
 
 class WrapLoginTest(unittest.TestCase):
-    def test_defers_then_finishes_session_on_expiry_notice(self):
-        original = Mock(side_effect=RuntimeError(
-            "로그인에 실패했습니다. (Status: 200, URL: "
-            "https://www.dhlottery.co.kr/mbrsrvc/ExpryPswdNoti)"
-        ))
-        client = Mock()
-        client._base_url = "https://www.dhlottery.co.kr"
-        client._game645_page = "https://ol.dhlottery.co.kr/olotto/game/game645.do"
-        ok = Mock(status_code=200)
-        ok.json.return_value = {"data": {}}
-        client._session.post.return_value = ok
+    EXPIRY = RuntimeError(
+        "로그인에 실패했습니다. (Status: 200, URL: "
+        "https://www.dhlottery.co.kr/mbrsrvc/ExpryPswdNoti)"
+    )
 
-        wrap_login(original)(client)
+    def test_defers_then_completes_login_on_expiry_notice(self):
+        client = _client(_site(logged_in=True))
+        client._session.post.return_value = _resp(json_body={"data": {"resultCnt": 1}})
+
+        wrap_login(Mock(side_effect=self.EXPIRY))(client)
 
         client._session.post.assert_called_once()
         self.assertEqual(client._session.post.call_args[0][0], DEFER_URL)
-        client._session.get.assert_any_call(
-            "https://www.dhlottery.co.kr/main", timeout=10
-        )
-        client._session.get.assert_any_call(
-            client._game645_page, timeout=10, allow_redirects=True
-        )
+        urls = [c.args[0] for c in client._session.get.call_args_list]
+        self.assertEqual(urls, [
+            LOGIN_SUCCESS_URL,
+            LOGIN_PROBE_URL,
+            "https://www.dhlottery.co.kr/main",
+            client._game645_page,
+        ])
+
+    def test_stops_before_purchase_when_still_logged_out(self):
+        client = _client(_site(logged_in=False))
+        client._session.post.return_value = _resp(json_body={"data": {"resultCnt": 1}})
+
+        with self.assertRaisesRegex(RuntimeError, "로그인이 완료되지 않았습니다"):
+            wrap_login(Mock(side_effect=self.EXPIRY))(client)
+        urls = [c.args[0] for c in client._session.get.call_args_list]
+        self.assertNotIn(client._game645_page, urls)
+
+    def test_refused_deferral_does_not_continue(self):
+        client = _client(_site(logged_in=True))
+        client._session.post.return_value = _resp(json_body={"data": {"userId": ""}})
+        with self.assertRaises(RuntimeError):
+            wrap_login(Mock(side_effect=self.EXPIRY))(client)
+        client._session.get.assert_not_called()
 
     def test_wrong_password_is_not_swallowed(self):
         original = Mock(
@@ -94,13 +165,6 @@ class WrapLoginTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             wrap_login(original)(client)
         client._session.post.assert_not_called()
-
-    def test_finish_login_hits_main_and_game_page(self):
-        client = Mock()
-        client._base_url = "https://www.dhlottery.co.kr"
-        client._game645_page = "https://ol.dhlottery.co.kr/olotto/game/game645.do"
-        finish_dhapi_login_session(client, timeout=3)
-        self.assertEqual(client._session.get.call_count, 2)
 
 
 class ExecCommandTest(unittest.TestCase):
